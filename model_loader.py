@@ -4,7 +4,9 @@ Load this script in GSlicer's Tools tab, then open `.stl` or `.3mf` files
 from the main toolbar ("Open Model" / drag-and-drop).
 """
 
+import array
 import deflate
+import gc
 import io
 import struct
 import goat
@@ -93,6 +95,8 @@ def _parse_3mf_bytes(filename, data_bytes):
         if name.lower().endswith(".model"):
             model_xml = content.decode("utf-8", "ignore")
             break
+    del entries
+    gc.collect()
     if not model_xml:
         raise ValueError("Invalid 3MF: no .model XML found")
 
@@ -122,20 +126,16 @@ def _parse_3mf_bytes(filename, data_bytes):
         name = tag.split()[0].rstrip("/")
         if name == "object":
             cur_obj_id = _attr(tag, "id")
-            cur_verts = []
-            cur_tris = []
+            cur_verts = array.array("f")
+            cur_tris = array.array("I")
         elif name == "vertex" and cur_verts is not None:
-            cur_verts.append((
-                float(_attr(tag, "x") or 0.0),
-                float(_attr(tag, "y") or 0.0),
-                float(_attr(tag, "z") or 0.0),
-            ))
+            cur_verts.append(float(_attr(tag, "x") or 0.0))
+            cur_verts.append(float(_attr(tag, "y") or 0.0))
+            cur_verts.append(float(_attr(tag, "z") or 0.0))
         elif name == "triangle" and cur_tris is not None:
-            cur_tris.append((
-                int(_attr(tag, "v1") or 0),
-                int(_attr(tag, "v2") or 0),
-                int(_attr(tag, "v3") or 0),
-            ))
+            cur_tris.append(int(_attr(tag, "v1") or 0))
+            cur_tris.append(int(_attr(tag, "v2") or 0))
+            cur_tris.append(int(_attr(tag, "v3") or 0))
         elif name == "item":
             oid = _attr(tag, "objectid")
             tf = _attr(tag, "transform")
@@ -145,22 +145,37 @@ def _parse_3mf_bytes(filename, data_bytes):
             if oid:
                 items.append((oid, mat))
 
+    del model_xml
+    gc.collect()
+
     out = goat.mesh.Mesh(filename)
-    if not items:
-        for oid, (verts, tris) in objects.items():
-            for i0, i1, i2 in tris:
-                out.add_triangle(verts[i0], verts[i1], verts[i2])
-    else:
-        for oid, mat in items:
-            if oid not in objects:
-                continue
-            verts, tris = objects[oid]
-            for i0, i1, i2 in tris:
-                out.add_triangle(
-                    _apply_3mf_transform(verts[i0], mat),
-                    _apply_3mf_transform(verts[i1], mat),
-                    _apply_3mf_transform(verts[i2], mat),
-                )
+    floats = out._floats
+    targets = [(oid, None) for oid in objects] if not items else items
+    for oid, mat in targets:
+        if oid not in objects:
+            continue
+        verts, tris = objects[oid]
+        if mat is None:
+            for j in range(0, len(tris), 3):
+                a = tris[j] * 3
+                b = tris[j + 1] * 3
+                c = tris[j + 2] * 3
+                floats.append(verts[a])
+                floats.append(verts[a + 1])
+                floats.append(verts[a + 2])
+                floats.append(verts[b])
+                floats.append(verts[b + 1])
+                floats.append(verts[b + 2])
+                floats.append(verts[c])
+                floats.append(verts[c + 1])
+                floats.append(verts[c + 2])
+        else:
+            for j in range(0, len(tris), 3):
+                for k in (tris[j] * 3, tris[j + 1] * 3, tris[j + 2] * 3):
+                    vx, vy, vz = _apply_3mf_transform((verts[k], verts[k + 1], verts[k + 2]), mat)
+                    floats.append(vx)
+                    floats.append(vy)
+                    floats.append(vz)
     if out.triangle_count() == 0:
         raise ValueError("3MF contained no triangles")
     return out
