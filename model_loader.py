@@ -34,14 +34,15 @@ def _parse_stl_bytes(filename, data_bytes):
         return goat.mesh.Mesh.parse_binary_stl(raw, filename)
 
 
-def _list_3mf_models(data):
-    """Return {normalized_path: (method, payload_off, comp_size)} for all .model entries."""
+def _list_3mf_entries(data):
+    """Return {normalized_path: (method, payload_off, comp_size)} for .model and model_settings.config."""
     eocd = data.rfind(b"PK\x05\x06")
     if eocd < 0 or eocd + 22 > len(data):
         raise ValueError("Invalid 3MF: missing ZIP central directory")
     total_entries = struct.unpack_from("<H", data, eocd + 10)[0]
     cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
     models = {}
+    settings_entry = None
     pos = cd_offset
     for _ in range(total_entries):
         if pos + 46 > len(data) or data[pos:pos + 4] != b"PK\x01\x02":
@@ -52,17 +53,52 @@ def _list_3mf_models(data):
         lfh_off = struct.unpack_from("<I", data, pos + 42)[0]
         name = data[pos + 46:pos + 46 + name_len].decode("utf-8", "ignore")
         pos += 46 + name_len + extra_len + cmt_len
-        if not name.lower().endswith(".model"):
-            continue
         if lfh_off + 30 > len(data) or data[lfh_off:lfh_off + 4] != b"PK\x03\x04":
             continue
         lf_name_len, lf_extra_len = struct.unpack_from("<HH", data, lfh_off + 26)
         payload_off = lfh_off + 30 + lf_name_len + lf_extra_len
-        norm = "/" + name.lstrip("/")
-        models[norm] = (method, payload_off, comp_size)
+        low = name.lower()
+        if low.endswith(".model"):
+            models["/" + name.lstrip("/")] = (method, payload_off, comp_size)
+        elif low.endswith("model_settings.config"):
+            settings_entry = (method, payload_off, comp_size)
     if not models:
         raise ValueError("Invalid 3MF: no .model XML found")
-    return models
+    return models, settings_entry
+
+
+def _read_bambu_part_extruders(data, settings_entry):
+    """Parse Metadata/model_settings.config into {(object_id, part_id): 0-based tool}."""
+    if not settings_entry:
+        return {}
+    chunks = []
+    with _open_model_entry(data, settings_entry) as s:
+        while True:
+            c = s.read(16384)
+            if not c:
+                break
+            chunks.append(c)
+    xml = b"".join(chunks).decode("utf-8", "ignore")
+    part_tools = {}
+    cur_obj = None
+    cur_part = None
+    for raw_line in xml.splitlines():
+        s = raw_line.strip()
+        if s.startswith("<object "):
+            cur_obj = _attr(s, "id")
+            cur_part = None
+        elif s.startswith("</object>"):
+            cur_obj = None
+        elif s.startswith("<part "):
+            cur_part = _attr(s, "id")
+        elif s.startswith("</part>"):
+            cur_part = None
+        elif s.startswith("<metadata ") and cur_obj is not None and cur_part is not None:
+            if _attr(s, "key") == "extruder":
+                val = _attr(s, "value")
+                if val and val.isdigit():
+                    part_tools[(cur_obj, cur_part)] = max(0, min(7, int(val) - 1))
+    return part_tools
 
 
 def _open_model_entry(data, entry):
@@ -215,7 +251,8 @@ def _mul_3mf_mat(a, b):
 
 
 def _parse_3mf_bytes(filename, data_bytes):
-    models = _list_3mf_models(data_bytes)
+    models, settings_entry = _list_3mf_entries(data_bytes)
+    part_tools = _read_bambu_part_extruders(data_bytes, settings_entry)
     root_path = "/3D/3dmodel.model"
     if root_path not in models:
         for p in models:
@@ -236,25 +273,32 @@ def _parse_3mf_bytes(filename, data_bytes):
     targets = [(oid, None) for oid in list(root_objs) + list(root_comps)] if not root_items else root_items
     for oid, item_mat in targets:
         if oid in root_objs:
-            resolved.append((root_path, oid, item_mat))
+            resolved.append((root_path, oid, item_mat, part_tools.get((oid, oid), 0)))
         elif oid in root_comps:
             for cpath, coid, cmat in root_comps[oid]:
                 if cpath in models:
-                    resolved.append((cpath, coid, _mul_3mf_mat(item_mat, cmat)))
+                    tool = part_tools.get((oid, coid), 0)
+                    resolved.append((cpath, coid, _mul_3mf_mat(item_mat, cmat), tool))
 
     total_tris = 0
-    for path, oid, _ in resolved:
+    has_multi_tool = False
+    for path, oid, _, tool in resolved:
         objs, _, _ = get_model(path)
         if oid in objs:
             total_tris += len(objs[oid][1]) // 3
+            if tool != 0:
+                has_multi_tool = True
     if total_tris == 0:
         raise ValueError("3MF contained no triangles")
 
     out = goat.mesh.Mesh(filename)
     floats = array.array("f", bytearray(total_tris * 36))
     out._floats = floats
+    tools = bytearray(total_tris) if has_multi_tool else None
+    out._tools = tools
     fi = 0
-    for path, oid, mat in resolved:
+    ti = 0
+    for path, oid, mat, tool in resolved:
         objs, _, _ = get_model(path)
         if oid not in objs:
             continue
@@ -276,6 +320,9 @@ def _parse_3mf_bytes(filename, data_bytes):
             floats[fi + 3] = verts[b]; floats[fi + 4] = verts[b + 1]; floats[fi + 5] = verts[b + 2]
             floats[fi + 6] = verts[c]; floats[fi + 7] = verts[c + 1]; floats[fi + 8] = verts[c + 2]
             fi += 9
+            if tools is not None:
+                tools[ti] = tool
+                ti += 1
     return out
 
 
@@ -324,8 +371,10 @@ def _handle_import(filename, data_bytes, parser):
     else:
         _PLATE_MESHES.clear()
         _PLATE_MESHES.append(mesh)
-        goat.mesh.submit(mesh, filename)
-        goat.toast("Loaded " + filename + " (" + str(mesh.triangle_count()) + " tris)")
+        tools = getattr(mesh, "_tools", None)
+        goat.mesh.submit(mesh, filename, tools=tools)
+        extra = " (multi-extruder)" if tools is not None else ""
+        goat.toast("Loaded " + filename + " (" + str(mesh.triangle_count()) + " tris)" + extra)
 
 
 def clear_plate(_vals):
