@@ -5,7 +5,7 @@ Example MicroPython (`goat`) plugins for [GSlicer](https://github.com/goat-coop/
 ## Installing a Plugin in GSlicer
 
 1. Open **Settings → Plugins** in GSlicer.
-2. Paste a raw `.py` URL (for example, `https://raw.githubusercontent.com/goat-coop/goat-plugins/main/test_cube_1cm.py`) into the URL field and click **Install**, or upload a `.py` file directly.
+2. Paste a raw `.py` URL (for example, `https://raw.githubusercontent.com/goat-coop/plugins/main/test_cube_1cm.py`) into the URL field and click **Install**, or upload a `.py` file directly.
 
 ## Examples
 
