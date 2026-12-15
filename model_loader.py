@@ -34,13 +34,14 @@ def _parse_stl_bytes(filename, data_bytes):
         return goat.mesh.Mesh.parse_binary_stl(raw, filename)
 
 
-def _open_3mf_model_stream(data):
-    """Find the .model entry in a 3MF ZIP and return (stream, close_fn) without buffering."""
+def _list_3mf_models(data):
+    """Return {normalized_path: (method, payload_off, comp_size)} for all .model entries."""
     eocd = data.rfind(b"PK\x05\x06")
     if eocd < 0 or eocd + 22 > len(data):
         raise ValueError("Invalid 3MF: missing ZIP central directory")
     total_entries = struct.unpack_from("<H", data, eocd + 10)[0]
     cd_offset = struct.unpack_from("<I", data, eocd + 16)[0]
+    models = {}
     pos = cd_offset
     for _ in range(total_entries):
         if pos + 46 > len(data) or data[pos:pos + 4] != b"PK\x01\x02":
@@ -57,13 +58,21 @@ def _open_3mf_model_stream(data):
             continue
         lf_name_len, lf_extra_len = struct.unpack_from("<HH", data, lfh_off + 26)
         payload_off = lfh_off + 30 + lf_name_len + lf_extra_len
-        comp = memoryview(data)[payload_off:payload_off + comp_size]
-        if method == 0:
-            return io.BytesIO(comp)
-        if method == 8:
-            return deflate.DeflateIO(io.BytesIO(comp), deflate.RAW, 15)
-        raise ValueError("Unsupported 3MF compression method: " + str(method))
-    raise ValueError("Invalid 3MF: no .model XML found")
+        norm = "/" + name.lstrip("/")
+        models[norm] = (method, payload_off, comp_size)
+    if not models:
+        raise ValueError("Invalid 3MF: no .model XML found")
+    return models
+
+
+def _open_model_entry(data, entry):
+    method, payload_off, comp_size = entry
+    comp = memoryview(data)[payload_off:payload_off + comp_size]
+    if method == 0:
+        return io.BytesIO(comp)
+    if method == 8:
+        return deflate.DeflateIO(io.BytesIO(comp), deflate.RAW, 15)
+    raise ValueError("Unsupported 3MF compression method: " + str(method))
 
 
 def _attr(tag, key):
@@ -89,13 +98,15 @@ def _apply_3mf_transform(v, m):
     )
 
 
-def _parse_3mf_bytes(filename, data_bytes):
+def _parse_single_model_stream(data, entry, model_path):
+    """Stream-parse one .model file into (objects, components, items)."""
     objects = {}
+    components = {}
     items = []
     cur_obj_id = None
     cur_verts = None
     cur_tris = None
-    with _open_3mf_model_stream(data_bytes) as stream:
+    with _open_model_entry(data, entry) as stream:
         carry = ""
         chunk_n = 0
         while True:
@@ -123,7 +134,8 @@ def _parse_3mf_bytes(filename, data_bytes):
                         continue
                     if tag[0] == "/":
                         if tag == "/object" and cur_obj_id is not None:
-                            objects[cur_obj_id] = (cur_verts, cur_tris)
+                            if cur_verts and cur_tris:
+                                objects[cur_obj_id] = (cur_verts, cur_tris)
                             cur_obj_id = None
                         continue
                     if tag.startswith("vertex "):
@@ -152,6 +164,16 @@ def _parse_3mf_bytes(filename, data_bytes):
                         cur_obj_id = _attr(tag, "id")
                         cur_verts = array.array("f")
                         cur_tris = array.array("I")
+                    elif tag.startswith("component ") and cur_obj_id is not None:
+                        cpath = _attr(tag, "p:path") or _attr(tag, "path") or model_path
+                        cpath = "/" + cpath.lstrip("/")
+                        coid = _attr(tag, "objectid")
+                        tf = _attr(tag, "transform")
+                        mat = [float(x) for x in tf.split()] if tf else None
+                        if mat and len(mat) != 12:
+                            mat = None
+                        if coid:
+                            components.setdefault(cur_obj_id, []).append((cpath, coid, mat))
                     elif tag.startswith("item "):
                         oid = _attr(tag, "objectid")
                         tf = _attr(tag, "transform")
@@ -166,36 +188,94 @@ def _parse_3mf_bytes(filename, data_bytes):
                 gc.collect()
             if not chunk:
                 break
-
     gc.collect()
+    return objects, components, items
 
-    out = goat.mesh.Mesh(filename)
-    targets = [(oid, None) for oid in list(objects)] if not items else items
-    total_tris = sum(len(objects[oid][1]) // 3 for oid, _ in targets if oid in objects)
+
+def _mul_3mf_mat(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    # 3MF 3x4 column-major-basis affine: [m0 m1 m2 m3 m4 m5 m6 m7 m8 tx ty tz]
+    return [
+        a[0]*b[0] + a[3]*b[1] + a[6]*b[2],
+        a[1]*b[0] + a[4]*b[1] + a[7]*b[2],
+        a[2]*b[0] + a[5]*b[1] + a[8]*b[2],
+        a[0]*b[3] + a[3]*b[4] + a[6]*b[5],
+        a[1]*b[3] + a[4]*b[4] + a[7]*b[5],
+        a[2]*b[3] + a[5]*b[4] + a[8]*b[5],
+        a[0]*b[6] + a[3]*b[7] + a[6]*b[8],
+        a[1]*b[6] + a[4]*b[7] + a[7]*b[8],
+        a[2]*b[6] + a[5]*b[7] + a[8]*b[8],
+        a[0]*b[9] + a[3]*b[10] + a[6]*b[11] + a[9],
+        a[1]*b[9] + a[4]*b[10] + a[7]*b[11] + a[10],
+        a[2]*b[9] + a[5]*b[10] + a[8]*b[11] + a[11],
+    ]
+
+
+def _parse_3mf_bytes(filename, data_bytes):
+    models = _list_3mf_models(data_bytes)
+    root_path = "/3D/3dmodel.model"
+    if root_path not in models:
+        for p in models:
+            if p.lower() == "/3d/3dmodel.model":
+                root_path = p
+                break
+        else:
+            root_path = next(iter(models))
+
+    parsed = {}
+    def get_model(path):
+        if path not in parsed:
+            parsed[path] = _parse_single_model_stream(data_bytes, models[path], path)
+        return parsed[path]
+
+    root_objs, root_comps, root_items = get_model(root_path)
+    resolved = []
+    targets = [(oid, None) for oid in list(root_objs) + list(root_comps)] if not root_items else root_items
+    for oid, item_mat in targets:
+        if oid in root_objs:
+            resolved.append((root_path, oid, item_mat))
+        elif oid in root_comps:
+            for cpath, coid, cmat in root_comps[oid]:
+                if cpath in models:
+                    resolved.append((cpath, coid, _mul_3mf_mat(item_mat, cmat)))
+
+    total_tris = 0
+    for path, oid, _ in resolved:
+        objs, _, _ = get_model(path)
+        if oid in objs:
+            total_tris += len(objs[oid][1]) // 3
     if total_tris == 0:
         raise ValueError("3MF contained no triangles")
+
+    out = goat.mesh.Mesh(filename)
     floats = array.array("f", bytearray(total_tris * 36))
     out._floats = floats
     fi = 0
-    for oid, mat in targets:
-        if oid not in objects:
+    for path, oid, mat in resolved:
+        objs, _, _ = get_model(path)
+        if oid not in objs:
             continue
-        verts, tris = objects[oid]
-        if mat is None:
-            for j in range(0, len(tris), 3):
-                a = tris[j] * 3
-                b = tris[j + 1] * 3
-                c = tris[j + 2] * 3
-                floats[fi] = verts[a]; floats[fi + 1] = verts[a + 1]; floats[fi + 2] = verts[a + 2]
-                floats[fi + 3] = verts[b]; floats[fi + 4] = verts[b + 1]; floats[fi + 5] = verts[b + 2]
-                floats[fi + 6] = verts[c]; floats[fi + 7] = verts[c + 1]; floats[fi + 8] = verts[c + 2]
-                fi += 9
-        else:
-            for j in range(0, len(tris), 3):
-                for k in (tris[j] * 3, tris[j + 1] * 3, tris[j + 2] * 3):
-                    vx, vy, vz = _apply_3mf_transform((verts[k], verts[k + 1], verts[k + 2]), mat)
-                    floats[fi] = vx; floats[fi + 1] = vy; floats[fi + 2] = vz
-                    fi += 3
+        verts, tris = objs[oid]
+        if mat is not None:
+            m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11 = mat
+            tverts = array.array("f", bytearray(len(verts) * 4))
+            for k in range(0, len(verts), 3):
+                vx, vy, vz = verts[k], verts[k + 1], verts[k + 2]
+                tverts[k] = m0 * vx + m3 * vy + m6 * vz + m9
+                tverts[k + 1] = m1 * vx + m4 * vy + m7 * vz + m10
+                tverts[k + 2] = m2 * vx + m5 * vy + m8 * vz + m11
+            verts = tverts
+        for j in range(0, len(tris), 3):
+            a = tris[j] * 3
+            b = tris[j + 1] * 3
+            c = tris[j + 2] * 3
+            floats[fi] = verts[a]; floats[fi + 1] = verts[a + 1]; floats[fi + 2] = verts[a + 2]
+            floats[fi + 3] = verts[b]; floats[fi + 4] = verts[b + 1]; floats[fi + 5] = verts[b + 2]
+            floats[fi + 6] = verts[c]; floats[fi + 7] = verts[c + 1]; floats[fi + 8] = verts[c + 2]
+            fi += 9
     return out
 
 
