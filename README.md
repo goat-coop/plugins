@@ -10,6 +10,7 @@ Example MicroPython (`goat`) plugins for [GSlicer](https://github.com/goat-coop/
 ## Examples
 
 - **`test_cube_1cm.py`** — Minimal example: generates a 10 × 10 × 10 mm (1 cm³) test cube via `goat.mesh.load_triangles`.
+- **`ooze_calibration.py`** — Two-tower stringing/ooze test driven by `goat.drool()`.
 - **`parametric_cad.py`** — Parametric CAD primitives (boxes, cylinders, gears, enclosures) in Python.
 - **`painted_fur.py`** — Surface-normal & height-masked fuzzy skin fur painter.
 - **`doll_hair.py`** — Variable-thickness painted hair strands per layer.
